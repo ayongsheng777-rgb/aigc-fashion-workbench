@@ -103,6 +103,13 @@ async def test_channel_connection(channel: dict[str, Any], api_key: str) -> dict
     base_url = channel["base_url"].rstrip("/")
     model = channel["model_name"]
 
+    if pid == "agent_self":
+        return {
+            "ok": True,
+            "charged": False,
+            "message": "MCP 智能体自身生图接力通道已就绪：未配云端 Key 时，接入 MCP 的智能体将自动用自身生图模型出图并回传工作台质检",
+        }
+
     if pid == "mock_demo":
         return {
             "ok": True,
@@ -191,6 +198,16 @@ async def generate_with_provider(
             included_refs=inc_meta,
             dropped_refs=drop_meta,
             error_reason=f"通道【{channel['display_name']}】在方案中标注为“待接通/待实测（三期）”，一期请选用火山 Seedream、阿里 Qwen-Image、Google Gemini Image、自定义兼容接口或本地沙盒演练通道。",
+        )
+
+    if pid == "agent_self":
+        return ProviderResult(
+            success=False,
+            provider_id=pid,
+            model_name=model_name,
+            included_refs=inc_meta,
+            dropped_refs=drop_meta,
+            error_reason="当前处于【MCP 智能体自身生图模型】接力模式：请直接向已连接 MCP 的 AI 智能体下达生成任务（智能体会调自身模型生图并自动回传工作台），或在右上角【⚙️ 模型与密钥】填入云端 API Key 后从网页直接开跑。",
         )
 
     if pid == "mock_demo":

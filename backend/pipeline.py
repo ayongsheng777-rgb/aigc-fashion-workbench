@@ -1,18 +1,21 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import os
 import uuid
 import zipfile
 from pathlib import Path
 from typing import Any
 
+import httpx
+
 from backend.config import EXPORTS_ROOT
 from backend.models import SHOT_TEMPLATE_BY_ID, ShotTemplate
-from backend.pose_library import POSE_MANAGER
+from backend.pose_library import POSE_DB_DIR, POSE_MANAGER, PRESETS_DIR
 from backend.project_store import STORE, WorkbenchStore, slugify_name
 from backend.prompts import build_reference_bundle, compose_single_pose_shot_prompt
-from backend.providers import generate_with_provider
+from backend.providers import _encode_ref_file, generate_with_provider
 from backend.qc import run_auto_qc
 
 
@@ -25,6 +28,18 @@ class PipelineOrchestrator:
         self.store = store
         self._tasks: dict[str, asyncio.Task[Any]] = {}
         self._cancel_flags: dict[str, str] = {}
+        self._agent_relay_ctx: dict[tuple[str, str], dict[str, Any]] = {}
+
+    def has_configured_cloud_channel(self) -> bool:
+        for ch in self.store.list_channels(for_mcp=True):
+            if (
+                ch["provider_id"] not in ("agent_self", "comfyui_local", "mock_demo")
+                and ch["phase_status"] in ("phase1_ready", "custom_configurable")
+                and ch["enabled"]
+                and ch["has_api_key"]
+            ):
+                return True
+        return False
 
     def resolve_provider_for_group(self, project_id: str, group_key: str, explicit_provider: str | None = None) -> str:
         allow_mock = os.environ.get("WORKBENCH_ALLOW_MOCK", "") == "1"
@@ -35,16 +50,35 @@ class PipelineOrchestrator:
         settings = self.store.get_settings()
         overrides = settings.get("group_provider_overrides") or {}
         if group_key in overrides and overrides[group_key]:
-            if overrides[group_key] != "mock_demo" or allow_mock:
-                return overrides[group_key]
+            ov = overrides[group_key]
+            if ov != "mock_demo" or allow_mock:
+                ov_ch = self.store.get_channel(ov, for_mcp=True)
+                if ov == "agent_self" or (ov_ch and ov_ch.get("has_api_key") and ov_ch.get("enabled")):
+                    return ov
+
         proj = self.store.get_project(project_id)
-        chosen = proj["meta"].get("default_provider") or settings.get("default_provider", "seedream")
-        if chosen == "mock_demo" and not allow_mock:
-            for ch in self.store.list_channels(for_mcp=True):
-                if ch["phase_status"] in ("phase1_ready", "custom_configurable") and ch["has_api_key"]:
-                    return ch["provider_id"]
-            return "seedream"
-        return chosen
+        chosen = proj["meta"].get("default_provider") or settings.get("default_provider", "agent_self")
+        if chosen == "mock_demo" and allow_mock:
+            return "mock_demo"
+        if chosen == "agent_self":
+            return "agent_self"
+
+        chosen_ch = self.store.get_channel(chosen, for_mcp=True)
+        if chosen_ch and chosen_ch.get("phase_status") != "phase3_pending" and chosen_ch.get("has_api_key") and chosen_ch.get("enabled"):
+            return chosen
+
+        # Look for any enabled cloud channel with an API key
+        for ch in self.store.list_channels(for_mcp=True):
+            if (
+                ch["provider_id"] not in ("agent_self", "comfyui_local", "mock_demo")
+                and ch["phase_status"] in ("phase1_ready", "custom_configurable")
+                and ch["enabled"]
+                and ch["has_api_key"]
+            ):
+                return ch["provider_id"]
+
+        # Automatic fallback: when no cloud API key is configured, automatically use MCP Agent's own built-in image model!
+        return "agent_self"
 
     def select_target_shots(
         self,
@@ -279,6 +313,27 @@ class PipelineOrchestrator:
             }
 
         first_prov = plan["shots"][0]["provider_id"]
+        # Seamless handoff when using MCP Agent's own built-in image model (`agent_self`)!
+        if first_prov == "agent_self":
+            if source != "mcp":
+                return {
+                    "started": False,
+                    "status": "agent_self_requires_mcp_agent",
+                    "project_id": pid,
+                    "message": (
+                        "当前未启用云端 API Key，处于【MCP 智能体自身生图模型】模式："
+                        "请直接在已连接 MCP 的 AI 智能体（如 Antigravity / Claude / Cursor）对话框中下达出图指令，由智能体调用其自身模型生图并自动回传工作台；"
+                        "若希望在网页直接按钮开跑，请在右上角【⚙️ 模型与密钥】配置并启用火山 Seedream / 阿里 Qwen / Gemini Key。"
+                    ),
+                }
+            return await self.prepare_shots_for_agent(
+                project_id=pid,
+                mode=mode,
+                shot_ids=shot_ids,
+                groups=groups,
+                force_regenerate=force_regenerate,
+            )
+
         first_ch = self.store.get_channel(first_prov, for_mcp=False)
         if not first_ch:
             return {"started": False, "status": "invalid_provider", "project_id": pid, "message": f"未知生图通道: {first_prov}"}
@@ -701,6 +756,20 @@ class PipelineOrchestrator:
 
         tmpl = SHOT_TEMPLATE_BY_ID[shot_id]
         eff_prov = self.resolve_provider_for_group(pid, tmpl.group_key, provider_id)
+        if eff_prov == "agent_self":
+            if source != "mcp":
+                raise ValueError(
+                    "当前未配置云端生图 API Key，处于【MCP 智能体自身生图模型】模式：请直接在已连 MCP 的 AI 智能体对话框中下达重做指令，或在右上角配置云端 API Key。"
+                )
+            return await self.prepare_shots_for_agent(
+                project_id=pid,
+                mode="custom",
+                shot_ids=[shot_id],
+                force_regenerate=True,
+                simplified_limbs=simplified_limbs,
+                extra_prompt_note=extra_prompt_note,
+            )
+
         ch = self.store.get_channel(eff_prov, for_mcp=False)
         if not ch:
             raise ValueError(f"未知生图通道: {eff_prov}")
@@ -798,6 +867,350 @@ class PipelineOrchestrator:
             "status": updated_shot["status"],
             "shot": updated_shot,
             "round_spent_cny": self.store.get_project(pid)["summary"]["round_spent_cny"],
+        }
+
+    def _ref_file_to_api_path(self, project_id: str, project_dir: Path, file_path: str) -> str:
+        fp = Path(file_path).resolve()
+        pdir_res = project_dir.resolve()
+        pdb_res = POSE_DB_DIR.resolve()
+        pre_res = PRESETS_DIR.resolve()
+        if str(fp).startswith(str(pdir_res)):
+            rel = fp.relative_to(pdir_res).as_posix()
+            return f"/api/projects/{project_id}/files/{rel}"
+        if str(fp).startswith(str(pdb_res)):
+            rel = fp.relative_to(pdb_res).as_posix()
+            return f"/api/pose-db/{rel}"
+        if str(fp).startswith(str(pre_res)):
+            rel = fp.relative_to(pre_res).as_posix()
+            return f"/api/pose-assets/{rel}"
+        return ""
+
+    async def prepare_shots_for_agent(
+        self,
+        project_id: str | None = None,
+        mode: str = "pilot_3plus1",
+        shot_ids: list[str] | None = None,
+        groups: list[str] | None = None,
+        force_regenerate: bool = False,
+        simplified_limbs: bool = False,
+        extra_prompt_note: str = "",
+        include_base64: bool = False,
+    ) -> dict[str, Any]:
+        """Prepare true reference image URLs (and optional base64) + single-pose isolated prompts
+        for the connected MCP Agent to generate using its OWN built-in image generation model!
+        """
+        pid, p_dir = self.store.get_project_dir(project_id)
+        asset_check = self.store.check_assets(pid)
+        if not asset_check["ready_to_run"]:
+            missing_names = [f"槽位{m['slot_index']}({m['title']})" for m in asset_check["missing_slots"]]
+            return {
+                "started": False,
+                "status": "assets_incomplete",
+                "project_id": pid,
+                "missing_slots": asset_check["missing_slots"],
+                "message": f"8个核心素材槽位尚未齐备，请先导入缺失槽位：{'; '.join(missing_names)}",
+            }
+
+        proj = self.store.get_project(pid)
+        settings = self.store.get_settings()
+        framing = proj["meta"].get("framing", "full")
+        aspect_ratio = proj["meta"].get("aspect_ratio") or settings.get("default_aspect_ratio", "3:4")
+        anti_ai = bool(settings.get("anti_ai_style", True))
+
+        pose_sels = proj["pose_selections"]
+        if pose_sels:
+            ok_frame, frame_err = self._validate_poses_framing(pose_sels, framing)
+            if not ok_frame:
+                return {"started": False, "status": "framing_mismatch", "project_id": pid, "message": frame_err}
+        else:
+            drawn_res = await POSE_MANAGER.draw_random_poses(count=4, include_back=False, framing=framing)  # type: ignore[arg-type]
+            pose_sels = drawn_res["poses"]
+
+        targets = self.select_target_shots(
+            project_id=pid,
+            mode=mode,
+            shot_ids=shot_ids,
+            groups=groups,
+            force_regenerate=force_regenerate,
+        )
+        if not targets:
+            return {
+                "started": False,
+                "status": "nothing_to_run",
+                "project_id": pid,
+                "message": "目标镜头均已完成（如需重做请设 force_regenerate=True 或直接传指定 shot_ids）。",
+            }
+
+        # Stage anchor-01 FIRST if anchor-01 is not yet completed, so subsequent shots carry the generated anchor!
+        anchor_shot = next((s for s in proj["shots"] if s["is_anchor"]), None)
+        anchor_done = bool(anchor_shot and anchor_shot["status"] == "completed")
+        target_ids = [s["shot_id"] for s in targets]
+        pending_after_anchor: list[str] = []
+
+        if not anchor_done and ("anchor-01" in target_ids or any(sid != "anchor-01" for sid in target_ids)):
+            pending_after_anchor = [sid for sid in target_ids if sid != "anchor-01"]
+            ready_ids = ["anchor-01"]
+        else:
+            ready_ids = target_ids
+
+        slots_map = {s["slot_index"]: s for s in proj["slots"]}
+        anchor_path = anchor_shot.get("output_abs_path") if anchor_shot and anchor_done else None
+        batch_key = "agent_batch_" + uuid.uuid4().hex[:8]
+        all_pose_names = [p["poseName"] for p in pose_sels]
+        prepared_packages: list[dict[str, Any]] = []
+
+        for idx, sid in enumerate(ready_ids, start=1):
+            tmpl = SHOT_TEMPLATE_BY_ID[sid]
+            prev_shot = self.store.get_shot(pid, sid)
+            pose_sel = None
+            pose_ref_file = None
+            if not tmpl.is_anchor and pose_sels:
+                pose_sel = pose_sels[(tmpl.pose_position - 1) % len(pose_sels)]
+                pose_ref_file = await POSE_MANAGER.resolve_pose_reference_file(pose_sel)
+
+            pose_id = (pose_sel or {}).get("poseId", "anchor-slot2")
+            pose_name = (pose_sel or {}).get("poseName", tmpl.default_pose_label)
+            pose_angle = (pose_sel or {}).get("angle", "正面")
+            pose_random = bool((pose_sel or {}).get("isRandom", False))
+            pose_tier = str((pose_sel or {}).get("tierLabel", ""))
+            pose_display = f"{'随机 · ' + pose_tier + '：' if pose_random else ''}{pose_name} ({pose_angle})"
+
+            inc_refs, drop_refs = build_reference_bundle(
+                shot=tmpl,
+                slots_map=slots_map,
+                anchor_image_path=anchor_path,
+                pose_ref_file_path=pose_ref_file,
+                pose_display_label=pose_display,
+                max_refs=10,
+            )
+
+            existing_base = prev_shot.get("base_prompt", "") if simplified_limbs else ""
+            assembled = compose_single_pose_shot_prompt(
+                shot=tmpl,
+                included_refs=inc_refs,
+                slots_map=slots_map,
+                pose_sel=pose_sel,
+                other_batch_pose_names=all_pose_names,
+                shot_index_in_batch=idx,
+                total_in_batch=len(ready_ids),
+                anti_ai_style=anti_ai,
+                aspect_ratio=aspect_ratio,
+                framing=framing,
+                simplified_redo=simplified_limbs,
+                existing_base_prompt=existing_base,
+                extra_note=extra_prompt_note,
+            )
+
+            inc_meta = []
+            for r in inc_refs:
+                api_rel = self._ref_file_to_api_path(pid, p_dir, r.file_path)
+                ref_entry: dict[str, Any] = {
+                    "ref_number": r.ref_number,
+                    "role": r.role,
+                    "lock_instruction": r.lock_instruction,
+                    "slot_index": r.slot_index,
+                    "source_key": r.source_key,
+                    "image_url": api_rel,  # Enriched to full LAN http://<IP>:8765/... URL by MCP layer!
+                }
+                if include_base64 and Path(r.file_path).exists():
+                    mime, b64, _ = _encode_ref_file(r.file_path, max_edge=1024)
+                    ref_entry["data_uri"] = f"data:{mime};base64,{b64}"
+                inc_meta.append(ref_entry)
+
+            drop_meta = [
+                {"ref_number": r.ref_number, "role": r.role, "slot_index": r.slot_index, "source_key": r.source_key}
+                for r in drop_refs
+            ]
+
+            self.store.mark_shot_running(pid, sid, "agent_self", "mcp-agent-builtin-model")
+            self._agent_relay_ctx[(pid, sid)] = {
+                "prompt_used": assembled["prompt_used"],
+                "negative_prompt": assembled["negative_prompt"],
+                "base_prompt": assembled["base_prompt"],
+                "pose_breakdown": assembled["pose_breakdown"],
+                "pose_id": pose_id,
+                "pose_label": pose_display,
+                "pose_random": pose_random,
+                "pose_tier": pose_tier,
+                "batch_key": prev_shot.get("batch_key") if simplified_limbs and prev_shot.get("batch_key") else batch_key,
+                "included_refs": [
+                    {"ref_number": x["ref_number"], "role": x["role"], "slot_index": x["slot_index"], "source_key": x["source_key"]}
+                    for x in inc_meta
+                ],
+                "dropped_refs": drop_meta,
+            }
+
+            prepared_packages.append(
+                {
+                    "shot_id": sid,
+                    "title": tmpl.title,
+                    "group_key": tmpl.group_key,
+                    "aspect_ratio": aspect_ratio,
+                    "pose_id": pose_id,
+                    "pose_label": pose_display,
+                    "prompt_used": assembled["prompt_used"],
+                    "negative_prompt": assembled["negative_prompt"],
+                    "reference_images": inc_meta,
+                }
+            )
+
+        self.store.update_project_meta(pid, {"batch_state": "running"})
+        self.store.log_activity(
+            f"🤖 已移交 MCP 智能体自身模型生成：{', '.join(ready_ids)}"
+            + (f"（定妆完成后待续：{len(pending_after_anchor)} 张）" if pending_after_anchor else ""),
+            source="mcp_agent_relay",
+            project_id=pid,
+        )
+
+        guide_msg = (
+            "【MCP 智能体自身生图执行指引】：工作台未配置第三方云端 API Key，已自动启用你（当前智能体）自身的生图能力！"
+            "请按顺序对 ready_shots 中的每张镜头：\n"
+            "1. 通过每项 `reference_images[].image_url` 下载全部参考图原文件到本地临时目录（或重调 `shot_prepare_for_agent(..., include_base64=True)` 直接拿 base64），传给你自身的生图工具/子智能体（如 `image-generator`）；\n"
+            "2. 严格使用对应的 `prompt_used` 与 `aspect_ratio` 生成图片；\n"
+            "3. 每生成完一张，立即读取成图文件转为 base64 调用 `shot_submit_from_agent(shot_id=..., image_base64=...)` 回传工作台完成自动质检与网页展示！"
+        )
+        if pending_after_anchor:
+            guide_msg += (
+                f"\n⚠️ 锚点优先提醒：因定妆基准图 `anchor-01` 尚未生成，本次先返回 `anchor-01`。"
+                f"请先生成并回传 `anchor-01` 后，再调用 `shot_prepare_for_agent(shot_ids={pending_after_anchor})` 继续生成后续镜头（届时会自动把刚生成的定妆基准图作为同一人参考锚点带入）！"
+            )
+
+        return {
+            "started": True,
+            "generation_mode": "agent_self_model",
+            "status": "agent_self_generation_required",
+            "project_id": pid,
+            "ready_shots": prepared_packages,
+            "pending_after_anchor": pending_after_anchor,
+            "instructions_for_agent": guide_msg,
+        }
+
+    async def submit_agent_generated_shot(
+        self,
+        shot_id: str,
+        project_id: str | None = None,
+        image_base64: str | None = None,
+        image_url: str | None = None,
+        file_path: str | None = None,
+        agent_model_name: str = "mcp-agent-builtin-model",
+    ) -> dict[str, Any]:
+        """Receive image generated by the connected MCP Agent's own model, run 4-dimension Auto-QC,
+        archive any previous version to `history/`, and persist to `output/<group>/<shot_id>.webp`!
+        """
+        pid = self.store.resolve_project_id(project_id)
+        if shot_id not in SHOT_TEMPLATE_BY_ID:
+            raise ValueError(f"未知镜头编号: {shot_id}")
+
+        raw_bytes: bytes
+        if image_base64 and image_base64.strip():
+            b64 = image_base64.strip()
+            if "," in b64 and b64.startswith("data:"):
+                b64 = b64.split(",", 1)[1]
+            raw_bytes = base64.b64decode(b64)
+        elif image_url and image_url.strip():
+            async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
+                r = await client.get(image_url.strip())
+                r.raise_for_status()
+                raw_bytes = r.content
+        elif file_path and file_path.strip():
+            p = Path(file_path.strip()).expanduser()
+            if not p.exists() or not p.is_file():
+                raise ValueError(f"工作台主机上未找到文件路径 `{file_path}`（跨电脑局域网调用请传 `image_base64`！）")
+            raw_bytes = p.read_bytes()
+        else:
+            raise ValueError("请提供 `image_base64`（局域网跨机推荐）、`image_url` 或工作台本机 `file_path` 之一")
+
+        proj = self.store.get_project(pid)
+        tmpl = SHOT_TEMPLATE_BY_ID[shot_id]
+        slots_map = {s["slot_index"]: s for s in proj["slots"]}
+        aspect_ratio = proj["meta"].get("aspect_ratio", "3:4")
+
+        ctx = self._agent_relay_ctx.pop((pid, shot_id), None)
+        if not ctx:
+            # Build default metadata if agent submitted directly without calling prepare first
+            pose_sels = proj["pose_selections"]
+            pose_sel = pose_sels[(tmpl.pose_position - 1) % len(pose_sels)] if (not tmpl.is_anchor and pose_sels) else None
+            inc_refs, drop_refs = build_reference_bundle(shot=tmpl, slots_map=slots_map, max_refs=10)
+            assembled = compose_single_pose_shot_prompt(
+                shot=tmpl,
+                included_refs=inc_refs,
+                slots_map=slots_map,
+                pose_sel=pose_sel,
+                aspect_ratio=aspect_ratio,
+            )
+            ctx = {
+                "prompt_used": assembled["prompt_used"],
+                "negative_prompt": assembled["negative_prompt"],
+                "base_prompt": assembled["base_prompt"],
+                "pose_breakdown": assembled["pose_breakdown"],
+                "pose_id": (pose_sel or {}).get("poseId", "anchor-slot2"),
+                "pose_label": (pose_sel or {}).get("poseName", tmpl.default_pose_label),
+                "pose_random": False,
+                "pose_tier": "",
+                "batch_key": "agent_direct_" + uuid.uuid4().hex[:8],
+                "included_refs": [
+                    {"ref_number": r.ref_number, "role": r.role, "slot_index": r.slot_index, "source_key": r.source_key}
+                    for r in inc_refs
+                ],
+                "dropped_refs": [
+                    {"ref_number": r.ref_number, "role": r.role, "slot_index": r.slot_index, "source_key": r.source_key}
+                    for r in drop_refs
+                ],
+            }
+
+        hero_slot = slots_map.get(tmpl.hero_slot_index) if tmpl.hero_slot_index else None
+        bg_slot = slots_map.get(8)
+        qc_report = run_auto_qc(
+            generated_bytes=raw_bytes,
+            shot_kind=tmpl.shot_kind,
+            group_key=tmpl.group_key,
+            expected_aspect_ratio=aspect_ratio,
+            hero_slot=hero_slot,
+            bg_slot=bg_slot,
+        )
+
+        saved_shot = self.store.save_generated_shot(
+            project_id=pid,
+            shot_id=shot_id,
+            image_bytes=raw_bytes,
+            provider_id="agent_self",
+            model_name=agent_model_name or "mcp-agent-builtin-model",
+            cost_cny=0.0,
+            prompt_text=ctx["prompt_used"],
+            negative_prompt=ctx["negative_prompt"],
+            base_prompt=ctx["base_prompt"],
+            pose_breakdown=ctx["pose_breakdown"],
+            pose_id=ctx["pose_id"],
+            pose_label=ctx["pose_label"],
+            pose_random=ctx["pose_random"],
+            pose_tier=ctx["pose_tier"],
+            batch_key=ctx["batch_key"],
+            included_refs=ctx["included_refs"],
+            dropped_refs=ctx["dropped_refs"],
+            auto_qc=qc_report,
+        )
+
+        # Update project batch_state if no more shots are currently 'running'
+        refreshed = self.store.get_project(pid)
+        still_running = any(s["status"] == "running" for s in refreshed["shots"])
+        if not still_running:
+            stage = "qc" if refreshed["summary"]["completed_20_count"] >= 20 else (
+                "pilot" if refreshed["summary"]["pilot_3plus1_completed"] else "anchor"
+            )
+            self.store.update_project_meta(pid, {"batch_state": "completed", "pipeline_stage": stage})
+
+        self.store.log_activity(
+            f"✅ MCP智能体自身模型回传成图 {shot_id} ({agent_model_name}) · 自动质检: {qc_report['overall_status']}",
+            source="mcp_agent_relay",
+            project_id=pid,
+        )
+        return {
+            "submitted": True,
+            "shot_id": shot_id,
+            "version": saved_shot["version"],
+            "auto_qc": qc_report,
+            "image_url": saved_shot["image_url"],
+            "project_summary": self.store.get_project(pid)["summary"],
         }
 
     def get_batch_status(self, project_id: str | None = None) -> dict[str, Any]:

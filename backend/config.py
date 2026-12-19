@@ -21,8 +21,13 @@ def ensure_dirs() -> None:
     EXPORTS_ROOT.mkdir(parents=True, exist_ok=True)
 
 
+from contextvars import ContextVar
+
+CURRENT_REQUEST_BASE_URL: ContextVar[str] = ContextVar("CURRENT_REQUEST_BASE_URL", default="")
+
+
 def detect_lan_ips() -> list[str]:
-    """Detect non-loopback IPv4 addresses on LAN interfaces."""
+    """Detect non-loopback IPv4 addresses on LAN interfaces, prioritizing standard LAN subnets (192.168.x.x / 172.16-31.x.x)."""
     ips: list[str] = []
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
@@ -42,6 +47,9 @@ def detect_lan_ips() -> list[str]:
                 ips.append(addr)
     except Exception:
         pass
+
+    # Prioritize physical LAN 192.168.x.x over virtual VPN/tunnel 10.x/198.18.x interfaces
+    ips.sort(key=lambda ip: (0 if ip.startswith("192.168.") else (1 if ip.startswith("172.") else 2)))
 
     if not ips:
         ips.append("127.0.0.1")

@@ -44,6 +44,23 @@ def slugify_name(name: str) -> str:
 
 DEFAULT_CHANNELS: list[dict[str, Any]] = [
     {
+        "provider_id": "agent_self",
+        "display_name": "MCP 智能体自身生图模型（免配 Key 接力）",
+        "phase_status": "agent_relay_ready",
+        "phase_badge": "未配云端 Key 时自动启用 · 调用接入 MCP 的智能体自身生图模型",
+        "enabled": True,
+        "base_url": "mcp://connected-agent-image-model",
+        "model_name": "agent-builtin-image-generator",
+        "aspect_ratio": "3:4",
+        "resolution": "1024x1365",
+        "concurrency": 2,
+        "unit_price_cny": 0.0,
+        "max_ref_images": 10,
+        "currency": "CNY",
+        "price_range_note": "0 元工作台侧扣费（由接入 MCP 的智能体调用其自身内置生图模型生成并回传质检）",
+        "extra_config": {"relay_mode": True},
+    },
+    {
         "provider_id": "seedream",
         "display_name": "火山方舟 Seedream",
         "phase_status": "phase1_ready",
@@ -240,7 +257,7 @@ class WorkbenchStore:
 
             default_settings = {
                 "active_project_id": "",
-                "default_provider": "seedream",
+                "default_provider": "agent_self",
                 "fallback_providers": [],
                 "budget_limit_cny": 20.0,
                 "confirmation_mode": "token_auto",
@@ -442,7 +459,7 @@ class WorkbenchStore:
             has_key = bool(d.pop("api_key_cipher", ""))
             hint = d.pop("key_hint", "")
             d["enabled"] = bool(d["enabled"])
-            d["has_api_key"] = has_key or d["provider_id"] in ("mock_demo", "comfyui_local")
+            d["has_api_key"] = has_key or d["provider_id"] in ("agent_self", "mock_demo", "comfyui_local")
             if not for_mcp:
                 d["key_hint"] = hint
             d["extra_config"] = json.loads(d.pop("extra_config_json", "{}") or "{}")

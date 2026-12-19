@@ -22,7 +22,7 @@ const MCP_PROMPT_PLAYBOOK: Record<PromptGuideTab, Array<{ tag: string; title: st
     {
       tag: '🧍 单独跑全身组 (4张)',
       title: '按当前白模姿态单独生成全身组 (4)',
-      prompt: '帮我按当前项目选定的白模姿态，单独生成全身组（调用 batch_start 设 groups=["fullbody"]，共 4 张全身成图；若定妆基准图未生成则自动先出定妆锚点），跑完把全身组 4 张的质检结果和局域网预览链接发给我。',
+      prompt: '帮我按当前项目选定的白模姿态，单独生成全身组 4 张成图（groups=["fullbody"]；若工作台未配第三方云端 Key，请直接走 agent_self 接力模式调用你自身的生图模型出图并通过 shot_submit_from_agent 回传工作台，若 anchor-01 定妆图未出则先出定妆锚点），全部完成后汇报质检结果。',
     },
     {
       tag: '① 体检 + 先验 3+1',
@@ -1350,8 +1350,14 @@ export default function App() {
                 >
                   {channels.map((ch) => (
                     <option key={ch.provider_id} value={ch.provider_id}>
-                      {ch.display_name} (¥{ch.unit_price_cny}/张)
-                      {ch.phase_status === 'phase3_pending' ? ' [三期待接通]' : !ch.has_api_key ? ' [待填Key]' : ' [已配Key]'}
+                      {ch.display_name} ({ch.unit_price_cny > 0 ? `¥${ch.unit_price_cny}/张` : '免工作台扣费'})
+                      {ch.provider_id === 'agent_self'
+                        ? ' [智能体自带模型]'
+                        : ch.phase_status === 'phase3_pending'
+                        ? ' [三期待接通]'
+                        : !ch.has_api_key
+                        ? ' [待填Key]'
+                        : ' [已配Key]'}
                     </option>
                   ))}
                 </select>
@@ -2146,28 +2152,45 @@ export default function App() {
                       {ch.price_range_note} · 累计记账：<b>{ch.total_images} 张 / ¥{ch.total_spent_cny.toFixed(2)}</b>
                     </div>
 
-                    <div className="form-row">
-                      <label>
-                        API Key 加密保险箱{' '}
-                        {ch.has_api_key ? (
-                          <span style={{ color: 'var(--ok)' }}>（已存加密密钥 {ch.key_hint || ''}）</span>
-                        ) : (
-                          <span style={{ color: 'var(--danger)' }}>（未配置）</span>
-                        )}
-                      </label>
-                      <div style={{ display: 'flex', gap: 6 }}>
-                        <input
-                          type="password"
-                          className="form-input"
-                          placeholder={ch.has_api_key ? '如需更换请输入新 API Key...' : '填入平台 API Key...'}
-                          value={keyDrafts[ch.provider_id] || ''}
-                          onChange={(e) => setKeyDrafts((p) => ({ ...p, [ch.provider_id]: e.target.value }))}
-                        />
-                        <button className="btn btn-sm btn-primary" onClick={() => handleSaveChannel(ch, { enabled: true })}>
-                          加密保存
-                        </button>
+                    {ch.provider_id === 'agent_self' ? (
+                      <div
+                        style={{
+                          background: 'var(--atelier-pine-soft)',
+                          color: 'var(--atelier-pine)',
+                          padding: '8px 10px',
+                          borderRadius: 8,
+                          fontSize: '11.5px',
+                          fontWeight: 600,
+                          marginBottom: 8,
+                          lineHeight: 1.5,
+                        }}
+                      >
+                        ✓ 免填 API Key · 当其它云端通道未启用/未填 Key 时自动生效：你在局域网向 MCP 智能体下达任务后，智能体将自动下载参考图、调用其自身生图模型出图并回传工作台质检展示。
                       </div>
-                    </div>
+                    ) : (
+                      <div className="form-row">
+                        <label>
+                          API Key 加密保险箱{' '}
+                          {ch.has_api_key ? (
+                            <span style={{ color: 'var(--ok)' }}>（已存加密密钥 {ch.key_hint || ''}）</span>
+                          ) : (
+                            <span style={{ color: 'var(--danger)' }}>（未配置）</span>
+                          )}
+                        </label>
+                        <div style={{ display: 'flex', gap: 6 }}>
+                          <input
+                            type="password"
+                            className="form-input"
+                            placeholder={ch.has_api_key ? '如需更换请输入新 API Key...' : '填入平台 API Key...'}
+                            value={keyDrafts[ch.provider_id] || ''}
+                            onChange={(e) => setKeyDrafts((p) => ({ ...p, [ch.provider_id]: e.target.value }))}
+                          />
+                          <button className="btn btn-sm btn-primary" onClick={() => handleSaveChannel(ch, { enabled: true })}>
+                            加密保存
+                          </button>
+                        </div>
+                      </div>
+                    )}
 
                     <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
                       <div className="form-row">

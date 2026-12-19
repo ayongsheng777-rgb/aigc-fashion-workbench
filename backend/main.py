@@ -17,6 +17,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from backend.config import (
     BASE_DIR,
+    CURRENT_REQUEST_BASE_URL,
     DEFAULT_HOST,
     DEFAULT_PORT,
     EXPORTS_ROOT,
@@ -719,47 +720,57 @@ class WorkbenchASGIHub:
             return
 
         path: str = scope.get("path", "")
+        headers_dict = {k.decode("latin1").lower(): v.decode("latin1") for k, v in scope.get("headers", [])}
+        req_host = headers_dict.get("host", "").strip()
+        req_scheme = scope.get("scheme", "http")
+        ctx_token = None
+        if req_host:
+            ctx_token = CURRENT_REQUEST_BASE_URL.set(f"{req_scheme}://{req_host}")
 
-        if path in ("/mcp", "/mcp/"):
-            tok = self._extract_token(scope)
-            if not verify_mcp_token(tok):
-                await self._send_401(send)
-                return
-            patched_scope = dict(scope)
-            patched_scope["path"] = "/mcp"
-            await self.stream_mcp(patched_scope, receive, send)
-            return
-
-        if path.startswith("/mcp-sse/"):
-            self._cleanup_expired_sse()
-            tok = self._extract_token(scope)
-            token_ok = verify_mcp_token(tok)
-            sid = self._extract_sse_session_id(scope)
-            session_ok = bool(sid and sid in self._authed_sse_sessions)
-
-            if not (token_ok or session_ok):
-                await self._send_401(send)
+        try:
+            if path in ("/mcp", "/mcp/"):
+                tok = self._extract_token(scope)
+                if not verify_mcp_token(tok):
+                    await self._send_401(send)
+                    return
+                patched_scope = dict(scope)
+                patched_scope["path"] = "/mcp"
+                await self.stream_mcp(patched_scope, receive, send)
                 return
 
-            if path.rstrip("/") == "/mcp-sse/sse":
-                async def wrapped_send(event: dict[str, Any]) -> None:
-                    if event.get("type") == "http.response.body":
-                        body_bytes = event.get("body", b"")
-                        if b"session_id=" in body_bytes:
-                            m = re.search(rb"session_id=([0-9a-fA-F\-]+)", body_bytes)
-                            if m:
-                                norm_sid = m.group(1).decode("ascii").replace("-", "")
-                                self._authed_sse_sessions[norm_sid] = time.monotonic() + 7200.0
-                    await send(event)
+            if path.startswith("/mcp-sse/"):
+                self._cleanup_expired_sse()
+                tok = self._extract_token(scope)
+                token_ok = verify_mcp_token(tok)
+                sid = self._extract_sse_session_id(scope)
+                session_ok = bool(sid and sid in self._authed_sse_sessions)
 
-                await self.sse_mcp(scope, receive, wrapped_send)
+                if not (token_ok or session_ok):
+                    await self._send_401(send)
+                    return
+
+                if path.rstrip("/") == "/mcp-sse/sse":
+                    async def wrapped_send(event: dict[str, Any]) -> None:
+                        if event.get("type") == "http.response.body":
+                            body_bytes = event.get("body", b"")
+                            if b"session_id=" in body_bytes:
+                                m = re.search(rb"session_id=([0-9a-fA-F\-]+)", body_bytes)
+                                if m:
+                                    norm_sid = m.group(1).decode("ascii").replace("-", "")
+                                    self._authed_sse_sessions[norm_sid] = time.monotonic() + 7200.0
+                        await send(event)
+
+                    await self.sse_mcp(scope, receive, wrapped_send)
+                    return
+
+                patched_scope = dict(scope)
+                if path == "/mcp-sse/messages":
+                    patched_scope["path"] = "/mcp-sse/messages/"
+                await self.sse_mcp(patched_scope, receive, send)
                 return
-
-            patched_scope = dict(scope)
-            if path == "/mcp-sse/messages":
-                patched_scope["path"] = "/mcp-sse/messages/"
-            await self.sse_mcp(patched_scope, receive, send)
-            return
+        finally:
+            if ctx_token is not None:
+                CURRENT_REQUEST_BASE_URL.reset(ctx_token)
 
         if not path.startswith("/api/") and path not in ("/docs", "/openapi.json", "/redoc"):
             if FRONTEND_DIST.exists():

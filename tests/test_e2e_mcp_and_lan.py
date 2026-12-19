@@ -325,3 +325,100 @@ async def test_8slot_upload_mcp_execution_framing_guard_and_simplified_redo(live
         assert dl.status_code == 200
         with zipfile.ZipFile(io.BytesIO(dl.content)) as zf:
             assert "jeans/jeans-01.webp" in zf.namelist()
+
+
+@pytest.mark.asyncio
+async def test_agent_self_model_relay_without_cloud_api_keys(live_workbench):
+    """Simulates a LAN MCP Agent (e.g. Antigravity on Windows) generating `fullbody` (4 shots)
+    using its OWN built-in image model when ZERO cloud API keys are configured on the workbench!
+    """
+    import base64
+
+    base_url = live_workbench["base_url"]
+    token = live_workbench["token"]
+
+    async with httpx.AsyncClient(timeout=30.0) as web_client:
+        # Disable cloud channels so workbench has zero configured cloud API keys
+        await web_client.put(f"{base_url}/api/channels/seedream", json={"enabled": False, "clear_key": True})
+        p_res = await web_client.post(
+            f"{base_url}/api/projects",
+            json={"name": "智能体自带模型接力测试项目", "aspect_ratio": "3:4"},
+        )
+        pid = p_res.json()["project"]["project_id"]
+
+        files_8 = [
+            ("files", (f"0{i}_slot.png", _make_png_bytes((150 + i * 8, 170, 190)), "image/png"))
+            for i in range(1, 9)
+        ]
+        await web_client.post(f"{base_url}/api/projects/{pid}/slots/batch-upload", files=files_8)
+
+    async with streamable_http_client(f"{base_url}/mcp?token={token}") as (read_stream, write_stream):
+        async with ClientSession(read_stream, write_stream) as session:
+            await session.initialize()
+
+            # 1. Agent inspects overview -> sees effective_generation_mode == 'agent_self_model'
+            ov = json.loads((await session.call_tool("workbench_overview", {})).content[0].text)
+            assert ov["effective_generation_mode"] == "agent_self_model"
+
+            # 2. Agent calls batch_start(groups=["fullbody"]) -> automatically receives anchor-01 first + pending_after_anchor!
+            prep1 = json.loads((await session.call_tool("batch_start", {"groups": ["fullbody"]})).content[0].text)
+            assert prep1["status"] == "agent_self_generation_required"
+            assert [s["shot_id"] for s in prep1["ready_shots"]] == ["anchor-01"]
+            assert prep1["pending_after_anchor"] == ["fullbody-01", "fullbody-02", "fullbody-03", "fullbody-04"]
+
+            # Verify reference image URLs are downloadable over HTTP
+            ref_url = prep1["ready_shots"][0]["reference_images"][0]["image_url"]
+            async with httpx.AsyncClient(timeout=10.0) as hc:
+                assert (await hc.get(ref_url)).status_code == 200
+
+            # 3. Agent generates anchor-01 with its own model and submits Base64 back via shot_submit_from_agent
+            gen_b64 = base64.b64encode(_make_png_bytes((160, 180, 205), size=(900, 1200))).decode("ascii")
+            sub_anchor = json.loads(
+                (
+                    await session.call_tool(
+                        "shot_submit_from_agent",
+                        {
+                            "shot_id": "anchor-01",
+                            "image_base64": gen_b64,
+                            "agent_model_name": "Antigravity-Nano-Banana",
+                        },
+                    )
+                ).content[0].text
+            )
+            assert sub_anchor["submitted"] is True
+            assert sub_anchor["project_summary"]["anchor_completed"] is True
+
+            # 4. Agent now prepares the 4 fullbody shots -> automatically carries newly generated anchor-01 as reference!
+            prep2 = json.loads(
+                (
+                    await session.call_tool(
+                        "shot_prepare_for_agent",
+                        {"shot_ids": prep1["pending_after_anchor"]},
+                    )
+                ).content[0].text
+            )
+            assert len(prep2["ready_shots"]) == 4
+            fb1_roles = [r["role"] for r in prep2["ready_shots"][0]["reference_images"]]
+            assert any("定妆基准锚点" in r for r in fb1_roles)
+            assert any("姿态准绳" in r for r in fb1_roles)
+
+            # 5. Agent submits all 4 fullbody shots and exports fullbody ZIP pack
+            for sid in prep1["pending_after_anchor"]:
+                sub = json.loads(
+                    (
+                        await session.call_tool(
+                            "shot_submit_from_agent",
+                            {"shot_id": sid, "image_base64": gen_b64, "agent_model_name": "Antigravity-Nano-Banana"},
+                        )
+                    ).content[0].text
+                )
+                assert sub["submitted"] is True
+
+            exp_fb = json.loads((await session.call_tool("export_pack", {"group_key": "fullbody"})).content[0].text)
+            assert exp_fb["file_count"] == 4
+            assert set(exp_fb["files"]) == {
+                "fullbody/fullbody-01.webp",
+                "fullbody/fullbody-02.webp",
+                "fullbody/fullbody-03.webp",
+                "fullbody/fullbody-04.webp",
+            }

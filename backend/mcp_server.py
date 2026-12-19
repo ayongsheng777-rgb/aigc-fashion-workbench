@@ -5,7 +5,7 @@ from typing import Any, Literal
 from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 
-from backend.config import DEFAULT_PORT, detect_lan_ips
+from backend.config import CURRENT_REQUEST_BASE_URL, DEFAULT_PORT, detect_lan_ips
 from backend.pipeline import PIPELINE
 from backend.pose_library import POSE_MANAGER, WAIMAO_PRESET_GROUP_NAME
 from backend.project_store import STORE
@@ -13,22 +13,29 @@ from backend.project_store import STORE
 
 MCP_INSTRUCTIONS = """
 你是【AIGC服饰电商 · 多商品演示工作台（白模姿态引擎 + 局域网双模 MCP）】的总控智能体。
-本项目采用【8 个核心参考图槽位（模特面部/基准站姿/夹克/T恤/牛仔裤/靴子/眼镜/影棚背景）+ 素体白模姿态库 & 外贸电商姿势组】架构，用户不再需要手动上传姿势图！
+本项目采用【8 个核心参考图槽位（模特面部/基准站姿/夹克/T恤/牛仔裤/靴子/眼镜/影棚背景）+ 104组离线白模姿态数据库 & 外贸电商姿势组】架构。
 
-标准执行原则：
-1. 若用户未指定 project_id，所有工具默认自动操作【当前活跃项目】（即用户在网页上正在编辑/上传素材的项目）。
-2. 新建或默认项目已自动挂载内置《外贸电商姿势组》（4 个标准机位：侧面二角度、侧面角度、后面特写[背面]、正面特写）。用户也可以让你从 104 组素体白模库检索替换姿态（`pose_catalog_search` + `pose_select_or_group`）或随机抽取白模姿态（`pose_draw_random`）。
-3. 开跑前先调 `asset_check` 核验 8 个素材槽位完整性，再调 `plan_estimate` 检查取景对齐与成本预估。
-4. 推荐按“先验 3+1，再跑满 20”流程：
-   - 先验：`batch_start(mode="pilot_3plus1", wait_for_completion=True)` 先跑定妆基准图 + 最难 3 张；
-   - 跑满：`batch_start(mode="remaining_17")` 或 `batch_start(mode="full_20")`。
-5. 若某张出现手脚肢体问题，优先调用 `image_retry(shot_id=..., simplified_limbs=True)` 触发「肢体有问题？只重做这一张」简化安全姿态重做（原图自动保留在 history/ 供对比回退）。
-6. 用户要求保存项目时调 `project_save`；导出时调 `export_pack` 返回英文命名 ZIP 及局域网直连下载链接。
-安全红线：单轮预算硬上限触顶自动停跑；API Key 永不经 MCP 返回。
+【核心生图路由铁律（必读！无云端 Key 时严禁报错停跑）】：
+1. 若工作台已启用并填好第三方云端生图通道 API Key（如火山 `seedream`、阿里 `qwen_image`、Google `gemini_image`）：调用 `batch_start` 由工作台后台直接调云端 API 并发出图。
+2. 若工作台未配置或未启用任何第三方云端 API Key（默认走 `agent_self`【MCP 智能体自身生图模型】通道）：
+   - 绝对不要报错停下，也不要要求用户先去网页配 API Key！
+   - 你必须直接调用【你（当前接入 MCP 的智能体）自身具备的生图工具或生图子智能体】（例如 Antigravity 的 `image-generator` / Nano Banana，或宿主环境的图像生成工具）执行真传参考图生图，标准闭环如下：
+     ① 领料：调用 `shot_prepare_for_agent`（或直接调 `batch_start`，它会自动返回 `ready_shots` 物料包），获取目标镜头的单姿态完整提示词 `prompt_used`、画幅 `aspect_ratio` 及全部参考图原文件的局域网下载链接 `reference_images[].image_url`（也可传 `include_base64=True` 直接拿 base64）；
+     ② 真传图生成：将 `reference_images` 下载/存到你的本地参考图目录，连同 `prompt_used` 一起传给你自身的生图模型生成图像（注意：若返回 `pending_after_anchor` 非空，必须先生成并回传 `anchor-01` 定妆基准图，再调 `shot_prepare_for_agent(shot_ids=pending_after_anchor)` 领取携带了定妆锚点图的后续镜头！）；
+     ③ 回传归档与质检：每生成完一张，立即将成图转为 Base64 调用 `shot_submit_from_agent(shot_id=..., image_base64=..., agent_model_name=...)` 回传给工作台——工作台会自动保存为英文命名 WebP、归档旧版至 `history/`、执行四维自动质检并实时刷新网页画册！
+
+其它标准执行原则：
+- 若用户未指定 `project_id`，所有工具自动操作【当前活跃项目】。
+- 若某张手脚肢体有瑕疵，调 `shot_prepare_for_agent(shot_ids=[...], simplified_limbs=True)`（或有云端 Key 时调 `image_retry(..., simplified_limbs=True)`）执行「肢体有问题？只重做这一张」简化安全姿态重做。
+- 导出时调 `export_pack` 返回英文命名 ZIP 及局域网直连下载链接。
+安全红线：单轮预算硬上限触顶自动停跑；第三方 API Key 永不经 MCP 返回。
 """.strip()
 
 
 def _lan_base_url() -> str:
+    req_base = CURRENT_REQUEST_BASE_URL.get("").strip()
+    if req_base:
+        return req_base.rstrip("/")
     ip = detect_lan_ips()[0]
     return f"http://{ip}:{DEFAULT_PORT}"
 
@@ -66,12 +73,20 @@ def create_mcp_server() -> MCPServer:
         active_id = STORE.resolve_project_id(None)
         active_proj = STORE.get_project(active_id)
         channels = STORE.list_channels(for_mcp=True)
+        has_cloud = PIPELINE.has_configured_cloud_channel()
         return _enrich_urls(
             {
                 "lan_workbench_url": _lan_base_url(),
                 "active_project_id": active_id,
                 "active_project_name": active_proj["name"],
                 "active_project_summary": active_proj["summary"],
+                "has_cloud_api_key_configured": has_cloud,
+                "effective_generation_mode": "cloud_api" if has_cloud else "agent_self_model",
+                "generation_routing_notice": (
+                    "检测到已启用云端生图通道，可直接调 batch_start 由工作台后台出图（或指定 provider_id='agent_self' 改由智能体自身模型生图）。"
+                    if has_cloud
+                    else "✅ 当前工作台未配置第三方云端生图 Key，已自动启用【MCP 智能体自身生图模型 (agent_self)】模式（就绪可用，无需报错或催用户配 Key）！当用户下达生图任务时，请直接调 shot_prepare_for_agent（或 batch_start）领取真传参考图 URL 与单姿态提示词，用你自身的生图模型/image-generator 子智能体生成图像后，调 shot_submit_from_agent(image_base64=...) 回传工作台完成自动质检与网页展示！"
+                ),
                 "pose_mode": active_proj["pose_mode"],
                 "pose_selections": active_proj["pose_selections"],
                 "pose_groups": [
@@ -405,11 +420,68 @@ def create_mcp_server() -> MCPServer:
         )
 
     @mcp.tool(
+        name="shot_prepare_for_agent",
+        description=(
+            "【智能体自身模型生图 · 第一步：领料】当工作台未配置云端 API Key（或指定由智能体自身生图）时调用。"
+            "返回目标镜头的完整单姿态隔离提示词 `prompt_used`、负面词 `negative_prompt`、画幅 `aspect_ratio` 以及全部真传参考图原文件的局域网下载链接 `reference_images[].image_url`（设 include_base64=True 可直接返回 base64 data_uri）。"
+            "注意：若 `anchor-01` 定妆基准图尚未生成，本工具会自动先返回 `anchor-01` 并告知 `pending_after_anchor` 清单；请先生成并调 `shot_submit_from_agent` 回传 `anchor-01`，再调本工具领取携带了定妆锚点图的后续镜头！"
+        ),
+    )
+    async def shot_prepare_for_agent(
+        project_id: str | None = None,
+        mode: Literal["pilot_3plus1", "remaining_17", "full_20", "anchor_only", "custom"] = "pilot_3plus1",
+        groups: list[str] | None = None,
+        shot_ids: list[str] | None = None,
+        force_regenerate: bool = False,
+        simplified_limbs: bool = False,
+        extra_prompt_note: str = "",
+        include_base64: bool = False,
+    ) -> dict[str, Any]:
+        eff_mode = "custom" if (shot_ids or groups) else mode
+        res = await PIPELINE.prepare_shots_for_agent(
+            project_id=project_id,
+            mode=eff_mode,
+            shot_ids=shot_ids,
+            groups=groups,
+            force_regenerate=force_regenerate,
+            simplified_limbs=simplified_limbs,
+            extra_prompt_note=extra_prompt_note,
+            include_base64=include_base64,
+        )
+        return _enrich_urls(res)
+
+    @mcp.tool(
+        name="shot_submit_from_agent",
+        description=(
+            "【智能体自身模型生图 · 第二步：回传成图质检归档】当你用自身生图模型（如 image-generator / Nano Banana）生成完单张图片后调用。"
+            "跨电脑局域网调用请读取你生成的本地图片转为 Base64 传入 `image_base64`（也可传 `image_url` 或工作台同机 `file_path`）。"
+            "工作台将自动存为标准英文名 WebP（如 output/fullbody/fullbody-01.webp）、归档历史版本至 history/、执行四维自动质检并实时刷新网页画册！"
+        ),
+    )
+    async def shot_submit_from_agent(
+        shot_id: str,
+        image_base64: str | None = None,
+        image_url: str | None = None,
+        file_path: str | None = None,
+        agent_model_name: str = "mcp-agent-builtin-model",
+        project_id: str | None = None,
+    ) -> dict[str, Any]:
+        res = await PIPELINE.submit_agent_generated_shot(
+            shot_id=shot_id,
+            project_id=project_id,
+            image_base64=image_base64,
+            image_url=image_url,
+            file_path=file_path,
+            agent_model_name=agent_model_name,
+        )
+        return _enrich_urls(res)
+
+    @mcp.tool(
         name="batch_start",
         description=(
             "启动真传参考图 + 白模单姿态隔离生图流水线。"
-            "mode 可选：'pilot_3plus1'（先跑定妆基准图+最难3张）、'remaining_17'（放行其余17张）、'full_20'（跑满整轮定妆+20张）、'anchor_only'。"
-            "也可通过 groups=['jeans','jacket','tshirt','boots','fullbody'] 指定分组，或 provider_id 指定生图通道（'seedream'、'qwen_image'、'gemini_image'、'custom_openai'）。"
+            "• 若工作台已启用云端 API Key（Seedream/Qwen/Gemini），由工作台后台直接并发请求云端出图；"
+            "• 若工作台未配置云端 API Key（默认走 `agent_self`），本工具不会报错，而是自动切换为【智能体自身模型接力模式】并返回 `ready_shots` 物料包（等同于调用 `shot_prepare_for_agent`），你只需接着用自身生图模型生成并调 `shot_submit_from_agent` 回传即可！"
         ),
     )
     async def batch_start(

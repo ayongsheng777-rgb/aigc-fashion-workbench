@@ -3,7 +3,9 @@
 > **核心架构**：
 > 1. **8 槽位真传原图锁款**：把模特面部、基准站姿、4 件主推服饰（夹克 / T恤 / 牛仔裤 / 靴子）、眼镜配饰与影棚背景**原文件**按角色编号随请求直传生图模型（上传自动裁除手机截屏黑边）；
 > 2. **完整本地化素体白模 & 3D Depth 姿态数据库（104 组全内置，零外网依赖）**：不再需要手动导入姿势图！仓库内已完整集成安全过滤后的 **104 组电商姿态**（含 98 组标准白模 5 机位 + 6 组自定义背面 `CB01–CB06`，配套全部缩略图、高清白模图与 3D Depth 深度图），默认挂载 **《外贸电商姿势组》**，支持自选序列另存为**一键套用姿势组合**与分层随机抽取；
-> 3. **局域网 Streamable HTTP / SSE + 本机 stdio 双模 MCP Server**：网页上传完 8 张素材后，在局域网任意电脑直接对 AI 智能体（Claude / Cursor / Cherry Studio / Cline / Antigravity 等）下达自然语言指令即可自动完成体检、单组/先验/整轮出图、肢体简化安全重做与英文命名 ZIP 导出。
+> 3. **局域网 Streamable HTTP / SSE + 本机 stdio 双模 MCP Server（支持“智能体自身模型免 Key 接力生图”）**：
+>    - 若工作台配置了火山 Seedream / 阿里 Qwen-Image / Google Gemini Image 的 API Key，则由工作台后台并发调云端 API 出图；
+>    - **若工作台未配置任何云端 API Key**：自动启用内置 **`agent_self`（MCP 智能体自身生图模型）** 接力模式！接入 MCP 的智能体（如 Antigravity / Claude / Cursor 等自带生图模型的助手）通过 `shot_prepare_for_agent` 领取局域网参考图原文件与单姿态隔离提示词，用智能体自身模型出图后调 `shot_submit_from_agent(image_base64=...)` 回传工作台完成自动质检、WebP 归档、网页画册实时展示与 ZIP 打包导出！
 
 ---
 
